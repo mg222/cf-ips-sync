@@ -1,0 +1,12 @@
+[Unit]
+Description=Sync Cloudflare IP ranges (cf-ips-sync)
+Documentation=https://github.com/mg222/cf-ips-sync
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cf-ips-sync --config /etc/cf-ips-sync.conf
+PrivateTmp=yes
+NoNewPrivileges=yes
+# Exit 2 = fetch/validation failed, nothing changed. Still reported as failed so you notice.

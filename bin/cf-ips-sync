@@ -1,0 +1,278 @@
+#!/bin/sh
+# cf-ips-sync — safely sync Cloudflare IP ranges into a file (e.g. an HAProxy ACL list),
+# validate the consumer's config, roll back on failure, and reload only when something changed.
+# SPDX-License-Identifier: MIT
+
+set -u
+
+VERSION=0.1.0
+PROG=cf-ips-sync
+
+# ---- defaults (override in the config file) -------------------------------
+CONFIG=/etc/cf-ips-sync.conf
+OUTPUT_FILE=/etc/haproxy/cloudflare.lst
+OUTPUT_MODE=0644
+OUTPUT_OWNER=
+SOURCE=api                                   # api | text
+API_URL=https://api.cloudflare.com/client/v4/ips
+V4_URL=https://www.cloudflare.com/ips-v4
+V6_URL=https://www.cloudflare.com/ips-v6
+INCLUDE_V4=1
+INCLUDE_V6=1
+MIN_V4=10
+MIN_V6=5
+MAX_SHRINK_PCT=30
+CHECK_CMD=
+RELOAD_CMD=
+HC_URL=
+CURL_OPTS="--max-time 20 --retry 3 --retry-delay 5 --retry-connrefused"
+LOCK_FILE=/run/lock/cf-ips-sync.lock
+LOG_LEVEL=info                               # quiet | info | debug
+
+DRY_RUN=0
+FORCE=0
+CONFIG_SET=0
+CLI_LOG_LEVEL=
+TMPDIR_RUN=
+STAGE=
+
+# ---- helpers ---------------------------------------------------------------
+log() {
+	lvl=$1; shift
+	case "$LOG_LEVEL:$lvl" in
+		quiet:info | quiet:debug | info:debug) return 0 ;;
+	esac
+	printf '%s: %s: %s\n' "$PROG" "$lvl" "$*" >&2
+}
+
+hc_ping() {
+	[ -n "$HC_URL" ] || return 0
+	url=$HC_URL
+	[ -n "$1" ] && url="$HC_URL/$1"
+	curl -fsS -m 10 --retry 3 -o /dev/null "$url" || log warn "healthcheck ping failed: $url"
+}
+
+die() {
+	code=$1; shift
+	log error "$*"
+	hc_ping fail
+	exit "$code"
+}
+
+# shellcheck disable=SC2329  # invoked via trap
+cleanup() {
+	[ -n "$STAGE" ] && rm -f "$STAGE"
+	[ -n "$TMPDIR_RUN" ] && rm -rf "$TMPDIR_RUN"
+}
+
+usage() {
+	cat <<EOF
+Usage: $PROG [options]
+
+Fetch Cloudflare IP ranges, validate them, write OUTPUT_FILE atomically,
+run CHECK_CMD (roll back on failure) and RELOAD_CMD - only when the list changed.
+
+Options:
+  -c, --config FILE   config file (default: /etc/cf-ips-sync.conf)
+  -n, --dry-run       fetch + validate + show diff, change nothing
+  -f, --force         skip the shrink guard (MAX_SHRINK_PCT)
+  -q, --quiet         errors and warnings only
+  -v, --verbose       debug output
+  -V, --version       print version
+  -h, --help          this help
+
+Exit codes: 0 ok (updated or unchanged), 1 usage/config, 2 fetch/validation
+failed (nothing changed), 3 CHECK_CMD failed (rolled back), 4 RELOAD_CMD failed.
+EOF
+}
+
+fetch() { # url outfile
+	log debug "fetch $1"
+	# shellcheck disable=SC2086  # CURL_OPTS is intentionally word-split
+	curl -fsS $CURL_OPTS -o "$2" "$1"
+}
+
+# print the JSON string array under "key" one item per line (no jq needed)
+json_array() { # file key
+	tr -d ' \t\r\n' <"$1" |
+		sed -n "s/.*\"$2\":\[\([^]]*\)\].*/\1/p" |
+		tr ',' '\n' | tr -d '"' | awk 'NF { print $1 }'
+}
+
+normalize() { # file -> strips CR, comments, blanks, surrounding spaces; always newline-terminated
+	tr -d '\r' <"$1" | sed 's/#.*//' | awk 'NF { print $1 }'
+}
+
+# IPv4 CIDR, prefix /8../32 (rejects 0.0.0.0/0 and other catch-alls)
+valid_v4() {
+	awk -F'[./]' '
+		NF != 5 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1
+			if ($5 !~ /^[0-9]+$/ || $5 + 0 < 8 || $5 + 0 > 32) exit 1
+		}' "$1"
+}
+
+# IPv6 CIDR, prefix /16../128
+valid_v6() {
+	awk -F/ '
+		NF != 2 { exit 1 }
+		$1 !~ /^[0-9A-Fa-f:]+$/ || $1 !~ /:/ { exit 1 }
+		$2 !~ /^[0-9]+$/ || $2 + 0 < 16 || $2 + 0 > 128 { exit 1 }' "$1"
+}
+
+count() { grep -c . "$1" || true; }
+
+# ---- args ------------------------------------------------------------------
+while [ $# -gt 0 ]; do
+	case $1 in
+		-c | --config)
+			[ $# -ge 2 ] || { usage >&2; exit 1; }
+			CONFIG=$2; CONFIG_SET=1; shift 2 ;;
+		-n | --dry-run) DRY_RUN=1; shift ;;
+		-f | --force) FORCE=1; shift ;;
+		-q | --quiet) CLI_LOG_LEVEL=quiet; shift ;;
+		-v | --verbose) CLI_LOG_LEVEL=debug; shift ;;
+		-V | --version) echo "$PROG $VERSION"; exit 0 ;;
+		-h | --help) usage; exit 0 ;;
+		*) usage >&2; exit 1 ;;
+	esac
+done
+
+# ---- config ----------------------------------------------------------------
+if [ -f "$CONFIG" ]; then
+	if [ -n "$(find "$CONFIG" -perm -0002 2>/dev/null)" ]; then
+		die 1 "refusing world-writable config: $CONFIG"
+	fi
+	# shellcheck disable=SC1090
+	. "$CONFIG"
+elif [ "$CONFIG_SET" = 1 ]; then
+	die 1 "config not found: $CONFIG"
+fi
+[ -n "$CLI_LOG_LEVEL" ] && LOG_LEVEL=$CLI_LOG_LEVEL
+[ "$DRY_RUN" = 1 ] && HC_URL=
+
+case $SOURCE in api | text) ;; *) die 1 "unknown SOURCE: $SOURCE (api|text)" ;; esac
+[ "$INCLUDE_V4" = 1 ] || [ "$INCLUDE_V6" = 1 ] || die 1 "INCLUDE_V4 and INCLUDE_V6 are both off"
+out_dir=$(dirname "$OUTPUT_FILE")
+[ -d "$out_dir" ] || die 1 "output directory does not exist: $out_dir"
+
+# ---- lock ------------------------------------------------------------------
+if [ -n "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+	exec 9>"$LOCK_FILE" || die 1 "cannot open lock file: $LOCK_FILE"
+	flock -n 9 || die 1 "another $PROG run is in progress"
+fi
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+TMPDIR_RUN=$(mktemp -d) || die 1 "mktemp failed"
+hc_ping start
+
+# ---- fetch -----------------------------------------------------------------
+v4=$TMPDIR_RUN/v4
+v6=$TMPDIR_RUN/v6
+: >"$v4"
+: >"$v6"
+
+if [ "$SOURCE" = api ]; then
+	raw=$TMPDIR_RUN/api.json
+	fetch "$API_URL" "$raw" || die 2 "download failed: $API_URL"
+	tr -d ' \t\r\n' <"$raw" | grep -q '"success":true' || die 2 "API response not successful: $API_URL"
+	[ "$INCLUDE_V4" = 1 ] && json_array "$raw" ipv4_cidrs >"$v4"
+	[ "$INCLUDE_V6" = 1 ] && json_array "$raw" ipv6_cidrs >"$v6"
+else
+	if [ "$INCLUDE_V4" = 1 ]; then
+		fetch "$V4_URL" "$TMPDIR_RUN/raw4" || die 2 "download failed: $V4_URL"
+		normalize "$TMPDIR_RUN/raw4" >"$v4"
+	fi
+	if [ "$INCLUDE_V6" = 1 ]; then
+		fetch "$V6_URL" "$TMPDIR_RUN/raw6" || die 2 "download failed: $V6_URL"
+		normalize "$TMPDIR_RUN/raw6" >"$v6"
+	fi
+fi
+
+# ---- validate --------------------------------------------------------------
+n4=$(count "$v4")
+n6=$(count "$v6")
+log debug "fetched $n4 IPv4 + $n6 IPv6 ranges"
+
+if [ "$INCLUDE_V4" = 1 ]; then
+	[ "$n4" -ge "$MIN_V4" ] || die 2 "too few IPv4 ranges: $n4 < MIN_V4=$MIN_V4"
+	valid_v4 "$v4" || die 2 "invalid IPv4 range in response"
+fi
+if [ "$INCLUDE_V6" = 1 ]; then
+	[ "$n6" -ge "$MIN_V6" ] || die 2 "too few IPv6 ranges: $n6 < MIN_V6=$MIN_V6"
+	valid_v6 "$v6" || die 2 "invalid IPv6 range in response"
+fi
+total=$((n4 + n6))
+
+new=$TMPDIR_RUN/new
+{
+	echo "# Cloudflare IP ranges - managed by $PROG, do not edit"
+	cat "$v4" "$v6"
+} >"$new"
+
+# ---- shrink guard ----------------------------------------------------------
+if [ -f "$OUTPUT_FILE" ] && [ "$FORCE" = 0 ]; then
+	old=$(grep -cE '^[0-9A-Fa-f:.]+/[0-9]+$' "$OUTPUT_FILE" || true)
+	if [ "$old" -gt 0 ]; then
+		min=$((old * (100 - MAX_SHRINK_PCT) / 100))
+		[ "$total" -ge "$min" ] ||
+			die 2 "list shrank from $old to $total entries (> ${MAX_SHRINK_PCT}%); use --force if expected"
+	fi
+fi
+
+# ---- compare ---------------------------------------------------------------
+if [ -f "$OUTPUT_FILE" ] && cmp -s "$new" "$OUTPUT_FILE"; then
+	log info "unchanged ($n4 IPv4 + $n6 IPv6) - nothing to do"
+	hc_ping ""
+	exit 0
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+	log info "dry-run: would update $OUTPUT_FILE ($n4 IPv4 + $n6 IPv6)"
+	if [ -f "$OUTPUT_FILE" ]; then diff -u "$OUTPUT_FILE" "$new" || true; else cat "$new"; fi
+	exit 0
+fi
+
+# ---- write atomically ------------------------------------------------------
+STAGE=$(mktemp "$out_dir/.$PROG.XXXXXX") || die 1 "cannot create temp file in $out_dir"
+cat "$new" >"$STAGE" || die 1 "write failed: $STAGE"
+chmod "$OUTPUT_MODE" "$STAGE" || die 1 "chmod $OUTPUT_MODE failed"
+if [ -n "$OUTPUT_OWNER" ]; then chown "$OUTPUT_OWNER" "$STAGE" || die 1 "chown $OUTPUT_OWNER failed"; fi
+
+had_prev=0
+if [ -f "$OUTPUT_FILE" ]; then
+	cp -p "$OUTPUT_FILE" "$OUTPUT_FILE.prev" || die 1 "backup failed: $OUTPUT_FILE.prev"
+	had_prev=1
+fi
+mv -f "$STAGE" "$OUTPUT_FILE" || die 1 "rename failed: $OUTPUT_FILE"
+STAGE=
+
+rollback() {
+	if [ "$had_prev" = 1 ]; then
+		STAGE=$(mktemp "$out_dir/.$PROG.XXXXXX") &&
+			cp -p "$OUTPUT_FILE.prev" "$STAGE" &&
+			mv -f "$STAGE" "$OUTPUT_FILE" && STAGE=
+	else
+		rm -f "$OUTPUT_FILE"
+	fi
+}
+
+# ---- check + reload --------------------------------------------------------
+if [ -n "$CHECK_CMD" ]; then
+	log debug "check: $CHECK_CMD"
+	if ! sh -c "$CHECK_CMD"; then
+		rollback || log error "ROLLBACK FAILED - restore $OUTPUT_FILE.prev manually"
+		die 3 "CHECK_CMD failed - rolled back $OUTPUT_FILE"
+	fi
+fi
+
+if [ -n "$RELOAD_CMD" ]; then
+	log debug "reload: $RELOAD_CMD"
+	sh -c "$RELOAD_CMD" || die 4 "RELOAD_CMD failed (new list is in place and passed CHECK_CMD)"
+fi
+
+log info "updated $OUTPUT_FILE ($n4 IPv4 + $n6 IPv6)"
+hc_ping ""
+exit 0

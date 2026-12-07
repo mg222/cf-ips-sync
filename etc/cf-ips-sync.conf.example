@@ -1,0 +1,41 @@
+# /etc/cf-ips-sync.conf — sourced as POSIX sh. Must not be world-writable.
+# Every key is optional; defaults shown.
+
+# Where the list is written (one CIDR per line + one "#" header line).
+OUTPUT_FILE=/etc/haproxy/cloudflare.lst
+OUTPUT_MODE=0644
+#OUTPUT_OWNER=root:haproxy
+
+# api  = https://api.cloudflare.com/client/v4/ips (one request, v4 + v6)
+# text = https://www.cloudflare.com/ips-v4 and ips-v6
+SOURCE=api
+#API_URL=https://api.cloudflare.com/client/v4/ips
+#V4_URL=https://www.cloudflare.com/ips-v4
+#V6_URL=https://www.cloudflare.com/ips-v6
+INCLUDE_V4=1
+INCLUDE_V6=1
+
+# Safety guards: refuse lists that are too small or shrink too much at once.
+MIN_V4=10
+MIN_V6=5
+MAX_SHRINK_PCT=30
+
+# Validate the consumer's config after writing. Non-zero exit => rollback.
+# HAProxy on the host:
+#CHECK_CMD="haproxy -c -q -f /etc/haproxy/haproxy.cfg"
+# HAProxy in Docker (config dir mounted into the container):
+#CHECK_CMD="docker exec haproxy haproxy -c -q -f /usr/local/etc/haproxy/haproxy.cfg"
+CHECK_CMD=
+
+# Graceful reload, runs only when the list changed and CHECK_CMD passed.
+#RELOAD_CMD="systemctl reload haproxy"
+#RELOAD_CMD="docker kill -s HUP haproxy"
+RELOAD_CMD=
+
+# Optional healthchecks.io-compatible ping URL (start / success / fail).
+#HC_URL=https://hc-ping.com/<uuid>
+HC_URL=
+
+#CURL_OPTS="--max-time 20 --retry 3 --retry-delay 5 --retry-connrefused"
+#LOCK_FILE=/run/lock/cf-ips-sync.lock
+#LOG_LEVEL=info
